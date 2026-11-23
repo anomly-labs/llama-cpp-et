@@ -5,6 +5,9 @@
 static inline float det_host_sqrtf(float a) { return sqrtf(a); }   // IEEE correctly rounded
 #include "ggml-det.h"
 #include "ggml-det-api.h"
+#include "../ggml-threading.h"
+
+#include <stdatomic.h>
 
 double ggml_det_sumsq_f32(const float * x, int n)                 { return det_sumsq_f32(x, n); }
 float  ggml_det_rms_scale(double sumsq, int n, float eps)          { return det_rms_scale(sumsq, n, eps); }
@@ -21,16 +24,23 @@ double ggml_det_exp_d(double x)                                    { return det_
 // f16_exact_dot_speed gate: random rows incl. inf/nan/subnormal, cancellation, permutation).
 static int16_t g_f16_M[65536];
 static int8_t  g_f16_E[65536];
-static volatile int g_f16_ready = 0;
+// Built once by the first caller (the pool threads of the first KQ MUL_MAT all arrive together):
+// acquire/release flag, fill under the ggml critical section, so no thread can see the flag
+// before the whole table.
+static atomic_int g_f16_ready = 0;
 static void det_f16_tables_init(void) {
-    if (g_f16_ready) return;
-    for (int h = 0; h < 65536; h++) {
-        int M, E;
-        det_f16_to_ME((uint16_t) h, &M, &E);
-        g_f16_M[h] = (int16_t) M;
-        g_f16_E[h] = (int8_t) E;
+    if (atomic_load_explicit(&g_f16_ready, memory_order_acquire)) return;
+    ggml_critical_section_start();
+    if (!atomic_load_explicit(&g_f16_ready, memory_order_relaxed)) {
+        for (int h = 0; h < 65536; h++) {
+            int M, E;
+            det_f16_to_ME((uint16_t) h, &M, &E);
+            g_f16_M[h] = (int16_t) M;
+            g_f16_E[h] = (int8_t) E;
+        }
+        atomic_store_explicit(&g_f16_ready, 1, memory_order_release);
     }
-    g_f16_ready = 1;
+    ggml_critical_section_end();
 }
 float ggml_det_dot_f16(const uint16_t * x, const uint16_t * y, int n) {
     // OpenEvolve f16_exact_dot_speed round 1 (2026-09-05): 16-lane chunks, two lanes per step,

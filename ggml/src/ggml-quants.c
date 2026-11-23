@@ -5,6 +5,9 @@
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-threading.h"
+
+#include <stdatomic.h>
 
 #include <math.h>
 #include <string.h>
@@ -607,14 +610,20 @@ static double ggml_bp8_code_to_double(uint8_t p, int * out_absT) {
     return (s ? -m : m) * ldexp(1.0, E);             // m * 2^E
 }
 
-// decoded value grid, built once (thread-safe enough: idempotent fill).
+// decoded value grid, built once by the first caller. Acquire/release flag, fill under the ggml
+// critical section: a plain flag lets the compiler (or a weakly ordered CPU) publish the flag
+// before the table, and the pool threads of the first GET_ROWS / MUL_MAT all race to here.
 static double g_bp8_val[256];
 static int    g_bp8_absT[256];                       // |T| = |4k+e| per code
-static int    g_bp8_ready = 0;
+static atomic_int g_bp8_ready = 0;
 static void ggml_bp8_init(void) {
-    if (g_bp8_ready) return;
-    for (int c = 0; c < 256; c++) g_bp8_val[c] = ggml_bp8_code_to_double((uint8_t) c, &g_bp8_absT[c]);
-    g_bp8_ready = 1;
+    if (atomic_load_explicit(&g_bp8_ready, memory_order_acquire)) return;
+    ggml_critical_section_start();
+    if (!atomic_load_explicit(&g_bp8_ready, memory_order_relaxed)) {
+        for (int c = 0; c < 256; c++) g_bp8_val[c] = ggml_bp8_code_to_double((uint8_t) c, &g_bp8_absT[c]);
+        atomic_store_explicit(&g_bp8_ready, 1, memory_order_release);
+    }
+    ggml_critical_section_end();
 }
 
 // Sorted value table for the nearest-code search (2026-09-05, gated bit-identical against the
@@ -623,19 +632,23 @@ static void ggml_bp8_init(void) {
 // (double absorption) the scan is used, because it returns the first code (0) in that case.
 static double  g_bp8_sv[255];
 static uint8_t g_bp8_sc[255];
-static volatile int g_bp8_sorted_ready = 0;
+static atomic_int g_bp8_sorted_ready = 0;   // acquire/release, filled once under the lock
 static int ggml_bp8_cmp_val(const void * a, const void * b) {
     const double x = g_bp8_val[*(const uint8_t *) a], y = g_bp8_val[*(const uint8_t *) b];
     return (x > y) - (x < y);
 }
 static void ggml_bp8_sorted_init(void) {
-    if (g_bp8_sorted_ready) return;
-    ggml_bp8_init();
-    uint8_t codes[255]; int n = 0;
-    for (int c = 0; c < 256; c++) if (c != BP8_NAR) codes[n++] = (uint8_t) c;
-    qsort(codes, n, 1, ggml_bp8_cmp_val);
-    for (int i = 0; i < n; i++) { g_bp8_sc[i] = codes[i]; g_bp8_sv[i] = g_bp8_val[codes[i]]; }
-    g_bp8_sorted_ready = 1;
+    if (atomic_load_explicit(&g_bp8_sorted_ready, memory_order_acquire)) return;
+    ggml_bp8_init();                      // takes and releases the lock itself (not recursive)
+    ggml_critical_section_start();
+    if (!atomic_load_explicit(&g_bp8_sorted_ready, memory_order_relaxed)) {
+        uint8_t codes[255]; int n = 0;
+        for (int c = 0; c < 256; c++) if (c != BP8_NAR) codes[n++] = (uint8_t) c;
+        qsort(codes, n, 1, ggml_bp8_cmp_val);
+        for (int i = 0; i < n; i++) { g_bp8_sc[i] = codes[i]; g_bp8_sv[i] = g_bp8_val[codes[i]]; }
+        atomic_store_explicit(&g_bp8_sorted_ready, 1, memory_order_release);
+    }
+    ggml_critical_section_end();
 }
 static uint8_t ggml_bp8_encode_scan(double x, int bounded) {
     uint8_t best = BP8_ZERO; double bestd = INFINITY;

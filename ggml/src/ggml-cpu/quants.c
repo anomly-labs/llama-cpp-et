@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "ggml-quants.h"
 #include "quants.h"
+#include "ggml-threading.h"
 
 #include "arch-fallback.h"
 
@@ -14,6 +15,7 @@
 #include <math.h>
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
+#include <stdatomic.h>
 
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
@@ -568,16 +570,24 @@ static double ggml_q256_to_double(const uint32_t q[8]) {
 }
 
 // precomputed (M,E) lattice: identical values to ggml_bp8_code_to_ME, hoisted
-// out of the dot inner loop. Idempotent init (all threads fill the same values).
+// out of the dot inner loop. Built once by the first caller; the pool threads of the first
+// MUL_MAT all arrive here together. The ready flag is an acquire/release atomic and the fill
+// runs under the ggml critical section: with a plain (or volatile) flag the compiler may store
+// the flag before the last table entries, and a thread that sees the flag early decodes with a
+// partly zero table -- a wrong exact dot.
 static int64_t g_bp8_lut_M[256];
 static int     g_bp8_lut_E[256];
-static volatile int g_bp8_lut_ready = 0;
+static atomic_int g_bp8_lut_ready = 0;
 static void ggml_bp8_lut_init(void) {
-    if (g_bp8_lut_ready) return;
-    for (int c = 0; c < 256; c++) {
-        ggml_bp8_code_to_ME((uint8_t) c, &g_bp8_lut_M[c], &g_bp8_lut_E[c]);
+    if (atomic_load_explicit(&g_bp8_lut_ready, memory_order_acquire)) return;
+    ggml_critical_section_start();
+    if (!atomic_load_explicit(&g_bp8_lut_ready, memory_order_relaxed)) {
+        for (int c = 0; c < 256; c++) {
+            ggml_bp8_code_to_ME((uint8_t) c, &g_bp8_lut_M[c], &g_bp8_lut_E[c]);
+        }
+        atomic_store_explicit(&g_bp8_lut_ready, 1, memory_order_release);
     }
-    g_bp8_lut_ready = 1;
+    ggml_critical_section_end();
 }
 
 // Binned accumulation (2026-09-05): products that share a shift are summed in an int64
